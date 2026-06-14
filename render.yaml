@@ -4,18 +4,27 @@ services:
     runtime: python
     buildCommand: pip install -r requirements.txt
     startCommand: streamlit run app.py --server.port $PORT --server.address 0.0.0.0 --server.headless true
+    disk:
+      name: jobpilot-data
+      mountPath: /data
+      sizeGB: 1
     envVars:
-      # LLM — set at least one
+      # LLM — Anthropic Claude is recommended (console.anthropic.com)
       - key: ANTHROPIC_API_KEY
         sync: false
+      - key: CLAUDE_MODEL
+        value: claude-sonnet-4-6
       - key: GOOGLE_API_KEY
         sync: false
       - key: OPENAI_API_KEY
         sync: false
-      # Job search APIs (optional — free sources work without these)
-      - key: SERPAPI_KEY
-        sync: false
+      # Persistent data directory (matches disk mountPath above)
+      - key: DATA_DIR
+        value: /data
+      # Job search APIs — add at least RAPIDAPI_KEY for LinkedIn/Indeed
       - key: RAPIDAPI_KEY
+        sync: false
+      - key: SERPAPI_KEY
         sync: false
       - key: ADZUNA_APP_ID
         sync: false

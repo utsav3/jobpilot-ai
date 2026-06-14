@@ -6,6 +6,13 @@ import os
 import tempfile
 from datetime import datetime
 
+# Load .env for local development (no-op when vars already set in environment)
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 import streamlit as st
 
 st.set_page_config(
@@ -330,7 +337,10 @@ with tab1:
 
     if uploaded:
         from utils.resume_parser import parse_resume
-        existing = {r["name"] for r in st.session_state.resumes}
+        # Use display_name (full filename with extension) for dedup — "name" in the
+        # parsed dict is the stem only (no extension), so comparing f.name against it
+        # always fails and causes infinite re-adds on rerun.
+        existing = {r["display_name"] for r in st.session_state.resumes}
         added = 0
         for f in uploaded:
             if f.name in existing:
@@ -397,6 +407,34 @@ with tab2:
 
     if not st.session_state.resumes:
         st.info("⬅️ Upload your resume first so AI can recommend the right searches for you.")
+
+    # ── Source status ─────────────────────────────────────────────────────
+    from utils.job_search import get_source_status
+    _sources = get_source_status()
+    _active_paid = [s for s in _sources if s["active"] and s["env_var"]]
+    _inactive_paid = [s for s in _sources if not s["active"] and s["env_var"]]
+
+    with st.expander(
+        f"📡 Job sources: {len(_active_paid)} paid + 2 free active"
+        + (" · ⚠️ LinkedIn/Indeed not configured" if not _active_paid else ""),
+        expanded=not _active_paid,
+    ):
+        for s in _sources:
+            icon = "✅" if s["active"] else "⬜"
+            st.markdown(
+                f"{icon} **{s['name']}** — {s['covers']}  \n"
+                + (f"<small>Setup: {s['setup']}</small>" if not s["active"] else "<small>Active</small>"),
+                unsafe_allow_html=True,
+            )
+        if _inactive_paid:
+            st.warning(
+                "For the best results (LinkedIn & Indeed jobs), add at least one paid API key. "
+                "**JSearch on RapidAPI (~$10/mo)** is the easiest starting point — it covers LinkedIn, "
+                "Indeed, Glassdoor, and ZipRecruiter in one subscription. Set `RAPIDAPI_KEY` in your "
+                "Render environment variables (or `.env` for local dev)."
+            )
+
+    st.markdown("")
 
     # ── AI recommendations ────────────────────────────────────────────────
     if st.session_state.resumes:
@@ -782,8 +820,10 @@ with tab3:
                 if actions:
                     priority_order = {"high": 0, "medium": 1, "low": 2}
                     priority_icon  = {"high": "🔴", "medium": "🟡", "low": "🟢"}
-                    cat_label      = {"verification": "Verify", "personalization": "Personalise",
-                                      "portfolio": "Portfolio", "authenticity": "Authenticity", "formatting": "Format"}
+                    cat_label      = {"invented": "⛔ Remove — AI invented this",
+                                      "verification": "Verify", "personalization": "Personalise",
+                                      "missing": "Add — you have this", "authenticity": "Authenticity",
+                                      "portfolio": "Portfolio", "formatting": "Format"}
                     with st.expander("📋 Before you submit — action checklist", expanded=True):
                         for a in sorted(actions, key=lambda x: priority_order.get(x.get("priority","low"), 2)):
                             icon = priority_icon.get(a.get("priority","low"), "🟢")

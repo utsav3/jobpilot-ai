@@ -13,8 +13,15 @@ Cloud provider priority (first key found wins):
   3. OpenAI            — OPENAI_API_KEY
 """
 import json
+import logging
 import os
 import re
+
+logger = logging.getLogger(__name__)
+
+# Module-level client singletons — avoid re-instantiating on every call
+_anthropic_client = None
+_openai_client = None
 
 
 _BANNED_PHRASES = """Do NOT use these words or phrases under any circumstances:
@@ -60,7 +67,7 @@ def get_provider() -> str:
 
 def get_provider_label() -> str:
     labels = {
-        "claude": f"Claude Sonnet",
+        "claude": "Claude Sonnet 4.6",
         "gemini": "Gemini 1.5 Flash",
         "openai": "GPT-4o-mini",
         "ollama": "Ollama llama3.1 (local)",
@@ -89,10 +96,28 @@ def _chat(prompt: str, max_tokens: int = 800) -> str:
     return _chat_ollama(prompt, max_tokens)
 
 
+def _get_anthropic_client():
+    global _anthropic_client
+    if _anthropic_client is None:
+        import anthropic
+        _anthropic_client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+    return _anthropic_client
+
+
+def _get_openai_client(base_url: str = None, api_key: str = None):
+    global _openai_client
+    if base_url is not None:
+        from openai import OpenAI
+        return OpenAI(api_key=api_key or "ollama", base_url=base_url)
+    if _openai_client is None:
+        from openai import OpenAI
+        _openai_client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+    return _openai_client
+
+
 def _chat_claude(prompt: str, max_tokens: int) -> str:
-    import anthropic
-    model = os.getenv("CLAUDE_MODEL", "claude-sonnet-4-5-20251001")
-    client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+    model = os.getenv("CLAUDE_MODEL", "claude-sonnet-4-6")
+    client = _get_anthropic_client()
     msg = client.messages.create(
         model=model,
         max_tokens=max_tokens,
@@ -113,8 +138,7 @@ def _chat_gemini(prompt: str, max_tokens: int) -> str:
 
 
 def _chat_openai(prompt: str, max_tokens: int) -> str:
-    from openai import OpenAI
-    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+    client = _get_openai_client()
     msg = client.chat.completions.create(
         model="gpt-4o-mini",
         max_tokens=max_tokens,
@@ -124,8 +148,7 @@ def _chat_openai(prompt: str, max_tokens: int) -> str:
 
 
 def _chat_ollama(prompt: str, max_tokens: int) -> str:
-    from openai import OpenAI
-    client = OpenAI(api_key="ollama", base_url="http://localhost:11434/v1")
+    client = _get_openai_client(base_url="http://localhost:11434/v1", api_key="ollama")
     msg = client.chat.completions.create(
         model="llama3.1",
         max_tokens=max_tokens,
@@ -162,9 +185,10 @@ Respond ONLY with raw JSON — no markdown fences, no preamble, no explanation a
 }}"""
 
     try:
-        raw = _clean_json(_chat(prompt, max_tokens=800))
+        raw = _clean_json(_chat(prompt, max_tokens=1200))
         return json.loads(raw)
-    except Exception:
+    except Exception as e:
+        logger.error("analyze_match failed: %s", e)
         return {
             "match_score": 0,
             "matching_skills": [],
@@ -176,60 +200,113 @@ Respond ONLY with raw JSON — no markdown fences, no preamble, no explanation a
 
 
 def tailor_resume(resume_text: str, job: dict) -> str:
-    prompt = f"""You are rewriting this person's resume to target a specific role.
-Your goal: produce something that passes ATS keyword scanning AND sounds like a real person wrote it — not a resume template.
+    prompt = f"""You are a professional resume editor. Your job is to ALIGN and POLISH — never to invent.
 
-ORIGINAL RESUME:
+The candidate is the sole source of truth. Every fact, number, company name, job title, technology, date, and achievement in your output MUST already exist verbatim or clearly implied in the ORIGINAL RESUME below. If it is not there, leave it out.
+
+═══════════════════════════════════════
+ORIGINAL RESUME (source of truth)
+═══════════════════════════════════════
 {resume_text[:5000]}
 
-TARGET: {job['title']} at {job['company']}
+═══════════════════════════════════════
+TARGET ROLE
+═══════════════════════════════════════
+{job['title']} at {job['company']}
+
 JOB DESCRIPTION:
 {job['description'][:3000]}
+
+═══════════════════════════════════════
+YOUR TASK — what AI does (and does NOT do)
+═══════════════════════════════════════
+YOU MAY:
+✓ Reorder bullets within a role to lead with the most relevant ones for this job
+✓ Tighten verbose sentences while keeping all the original facts intact
+✓ Weave in keywords from the job description naturally — but only when they describe something the candidate already did
+✓ Rewrite the professional summary to speak directly to this role, using only skills/experience already present in the resume
+✓ De-emphasise or move to the bottom bullets that are irrelevant to this role
+✓ Standardise formatting and section order
+
+YOU MUST NOT:
+✗ Invent any metric, percentage, dollar amount, or outcome not in the original resume
+✗ Add any technology, tool, language, or framework the candidate did not list
+✗ Add any responsibility, project, or achievement that does not exist in the original
+✗ Change any company name, job title, date, or degree
+✗ Use vague filler bullets like "drove growth through strategic initiatives" — if you can't ground it in the original, omit it
+✗ Pad the resume to look more impressive — a shorter honest resume beats a longer fabricated one
+
+INTEGRITY CHECK: Before writing each bullet, ask yourself: "Is every word in this bullet supported by the original resume?" If no → rewrite or cut.
 
 {_BANNED_PHRASES}
 
 {_VOICE_RULES}
 
-Structural rules:
-1. Keep section order: Name/Contact → Summary → Experience → Skills → Education
-2. Professional summary: 3-4 sentences, directly names this role and company, references 1-2 specific skills from the job description
-3. Experience bullets: lead with the most relevant 2-3 bullets per role, de-emphasize or remove bullets unrelated to this role
-4. Naturally include keywords from the job description — do not stuff them, weave them into actual sentences
-5. Quantify achievements using numbers already in the original resume only. Do NOT invent metrics, companies, degrees, dates, or technologies
-6. Keep ALL factual information accurate — this is non-negotiable
+STRUCTURE:
+1. Name / Contact (unchanged)
+2. Professional Summary — 3-4 sentences targeting this role, built only from what is in the resume
+3. Experience — same roles and dates as original; reordered/tightened bullets only
+4. Skills — same skills as original; reorder to match job description priority
+5. Education — unchanged
 
-Output the complete tailored resume text only. No explanations before or after."""
+Output the complete tailored resume text only. No preamble, no commentary after."""
 
     return _chat(prompt, max_tokens=4000)
 
 
 def generate_cover_letter(resume_text: str, job: dict, candidate_name: str = "Candidate") -> str:
     company = job.get("company", "the company")
-    prompt = f"""Write a cover letter for this job application. It should sound like the applicant wrote it themselves — direct, confident, and specific. Not a template.
+    prompt = f"""You are a cover letter editor, not a ghostwriter. Your job is to help the candidate tell their real story clearly — not to invent a story for them.
 
-APPLICANT RESUME:
+Every experience, achievement, and number you mention MUST come from the RESUME below. You are building a narrative from real facts, not creating facts to fill a narrative.
+
+═══════════════════════════════════════
+CANDIDATE RESUME (your only source of facts)
+═══════════════════════════════════════
 {resume_text[:3000]}
 
-ROLE: {job['title']} at {company}
+═══════════════════════════════════════
+ROLE
+═══════════════════════════════════════
+{candidate_name} is applying for: {job['title']} at {company}
+
 JOB DESCRIPTION:
 {job['description'][:2500]}
 
-CANDIDATE NAME: {candidate_name}
+═══════════════════════════════════════
+RULES
+═══════════════════════════════════════
+FACTS — you must not invent:
+✗ No metric or number unless it is in the resume
+✗ No technology or tool unless the candidate listed it
+✗ No project, achievement, or outcome unless it is in the resume
+✗ No claim about culture fit, passion, or personal qualities that isn't grounded in a real example from the resume
+
+STRUCTURE — what you are building:
+Paragraph 1 — Opening hook (2-3 sentences)
+  • DO NOT start with "I am writing to", "I am excited to", "I am reaching out"
+  • Open with one specific, real achievement from the resume — the kind of thing only this candidate could have written
+  • Then connect it directly to what this role requires
+
+Paragraph 2 — Relevant experience (3-5 sentences)
+  • Pick the 2-3 experiences from the resume most relevant to this job description
+  • Use real details: actual numbers, actual technologies, actual outcomes from the resume
+  • If no number is available, describe what happened concretely — avoid vague verbs
+
+Paragraph 3 — Why this company (2-3 sentences)
+  • One specific, honest reason to work at {company} — based only on what the job description reveals about the company, team, or product
+  • It must be specific enough that it could NOT be copy-pasted to a competitor
+
+Paragraph 4 — Close (2 sentences max)
+  • Direct and confident. No gushing. A simple call to action.
 
 {_BANNED_PHRASES}
 
 {_VOICE_RULES}
 
-Cover letter specific requirements:
-- Do NOT open with "I am writing to", "I am excited to apply", "I am reaching out", or any variant of those phrases
-- Open with a hook that references either: a specific thing about the company, a concrete achievement of the candidate, or a direct statement about the role — something a generic applicant could not have written
-- Include exactly one genuine, specific reason to work at {company} — it must be specific enough that it would not apply to a competitor. Use what the job description reveals about the company's product, mission, or team
-- Paragraph 2 and 3: Connect 2-3 concrete experiences (with numbers if available in the resume) to key requirements in the job description
-- Final paragraph: Brief, direct close with a call to action. No gushing.
-- Length: 3-4 paragraphs, under 380 words total
-- Tone: Professional but not stiff. The way a competent person speaks, not performs.
+Length: under 380 words. Tone: the way a competent professional speaks — not performing enthusiasm, just clear and direct.
 
-Output only the cover letter body text. No subject line, no "Dear Hiring Manager" header, no date, no metadata."""
+Output only the body text. No "Dear Hiring Manager", no date, no subject line, no sign-off name — just the four paragraphs."""
 
     return _chat(prompt, max_tokens=1200)
 
@@ -265,7 +342,8 @@ Respond ONLY with raw JSON — no markdown, no preamble:
     try:
         raw = _clean_json(_chat(prompt, max_tokens=1000))
         return json.loads(raw)
-    except Exception:
+    except Exception as e:
+        logger.error("suggest_job_searches failed: %s", e)
         return {
             "primary_titles": [],
             "alternative_titles": [],
@@ -281,34 +359,62 @@ def generate_manual_actions(
     cover_letter: str,
 ) -> list:
     company = job.get("company", "the company")
-    prompt = f"""You are a career coach doing a final review before a job application is submitted.
-Your job is to find everything the applicant needs to fix or verify manually. Be specific — generic advice is useless.
+    prompt = f"""You are a senior career coach doing a final integrity review before this application is submitted.
 
-ORIGINAL RESUME (source of truth for facts):
+Your primary job is to catch anything the AI may have invented or embellished. The ORIGINAL RESUME is the ground truth — anything in the tailored documents that cannot be traced back to it is a problem.
+
+═══════════════════════════════════════
+ORIGINAL RESUME (ground truth)
+═══════════════════════════════════════
 {resume_text[:3000]}
 
 JOB: {job['title']} at {company}
 
-TAILORED RESUME (AI-generated, needs human review):
+═══════════════════════════════════════
+AI-GENERATED TAILORED RESUME (needs human review)
+═══════════════════════════════════════
 {tailored_resume[:4000]}
 
-COVER LETTER (AI-generated, needs human review):
+═══════════════════════════════════════
+AI-GENERATED COVER LETTER (needs human review)
+═══════════════════════════════════════
 {cover_letter[:2000]}
 
-Review for:
-1. VERIFICATION — any dates, company names, job titles, or technologies in the tailored version that differ from or are absent in the original resume
-2. PERSONALIZATION — any sentence in the cover letter that references {company} generically (could apply to any company). Flag the exact sentence.
-3. PORTFOLIO/LINKS — if the job description mentions portfolio, GitHub, or work samples, or the candidate's original resume lists URLs that didn't make it into the tailored version
-4. AUTHENTICITY — phrases that still sound like an AI template ("results-driven", "passionate about technology", "I am confident that", "I would be a great fit", "I am writing to")
-5. FORMATTING — obvious structural problems (placeholder text like [Company], doubled spaces, broken bullet structure)
+═══════════════════════════════════════
+WHAT TO CHECK
+═══════════════════════════════════════
+1. INVENTED CONTENT — the most critical check
+   • Any metric, percentage, or dollar amount in the tailored docs that is NOT in the original resume → flag it with the exact text
+   • Any technology, tool, or skill claimed that the original resume does not list → flag it
+   • Any responsibility or achievement that cannot be found in any form in the original resume → flag it
+   • Quote the exact invented phrase so the candidate knows what to fix or delete
 
-Return 3-8 action items (prioritize HIGH items). Respond ONLY with a raw JSON array:
+2. VERIFICATION — softer factual drift
+   • Job titles, company names, or dates that changed slightly
+   • Degrees or certifications worded differently than the original
+
+3. PERSONALIZATION — cover letter specificity
+   • Any sentence referencing {company} that could copy-paste to any other company → flag the exact sentence
+   • The opening should reference a real achievement; if it's vague, flag it
+
+4. AUTHENTICITY — AI fingerprints
+   • Phrases like "results-driven", "passionate about", "I am confident that", "I would be a great fit", "proven track record", "strong work ethic" — flag the exact phrase
+   • Bullets that are vague process statements ("managed end-to-end delivery") with no real detail — flag them
+
+5. MISSING STRENGTHS — things the candidate has that didn't make it in
+   • Relevant skills, certifications, or achievements in the original that match the job description but are absent from the tailored resume
+
+6. FORMATTING — structural issues
+   • Placeholder text like [Company Name], [Date], [Your Name]
+   • Broken bullet structure, doubled spaces, or obvious template artifacts
+
+Return 3-8 action items, prioritising HIGH. Respond ONLY with a raw JSON array — no markdown, no preamble:
 [
   {{
     "priority": "<high|medium|low>",
-    "category": "<verification|personalization|portfolio|authenticity|formatting>",
-    "action": "<specific thing to do — name the exact text or field>",
-    "reason": "<one sentence why this matters>"
+    "category": "<invented|verification|personalization|authenticity|missing|formatting>",
+    "action": "<specific action — quote the exact text that needs fixing>",
+    "reason": "<one sentence on why this matters to a recruiter>"
   }}
 ]"""
 
@@ -316,5 +422,6 @@ Return 3-8 action items (prioritize HIGH items). Respond ONLY with a raw JSON ar
         raw = _clean_json(_chat(prompt, max_tokens=1500))
         result = json.loads(raw)
         return result if isinstance(result, list) else []
-    except Exception:
+    except Exception as e:
+        logger.error("generate_manual_actions failed: %s", e)
         return []

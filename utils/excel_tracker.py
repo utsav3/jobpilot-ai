@@ -5,8 +5,13 @@ from openpyxl.worksheet.table import Table, TableStyleInfo
 from datetime import datetime
 import os
 
-
-TRACKER_FILE = "JobPilot_Applications.xlsx"
+# Allow overriding via env var so deployed instances (Render persistent disk,
+# mounted volume, etc.) can point to a durable path.
+_default_path = os.path.join(
+    os.getenv("DATA_DIR", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "JobPilot_Applications.xlsx",
+)
+TRACKER_FILE = os.getenv("TRACKER_FILE", _default_path)
 
 HEADERS = [
     "Date Applied", "Job Title", "Company", "Location",

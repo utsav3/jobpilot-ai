@@ -1,8 +1,11 @@
+import logging
 import re
 import os
 import requests
 from typing import List, Dict
 from datetime import datetime
+
+logger = logging.getLogger(__name__)
 
 COUNTRY_CODES = {
     "United States": "us",
@@ -37,10 +40,11 @@ def search_adzuna(keywords: str, location: str, country_code: str = "us", num: i
         for j in r.json().get("results", []):
             salary_min = j.get("salary_min")
             salary_max = j.get("salary_max")
+            loc_name = j.get("location", {}).get("display_name", location or "United States")
             jobs.append({
                 "title": j.get("title", ""),
                 "company": j.get("company", {}).get("display_name", "N/A"),
-                "location": j.get("location", {}).get("display_name", location or "United States"),
+                "location": loc_name,
                 "description": j.get("description", ""),
                 "url": j.get("redirect_url", ""),
                 "salary_min": salary_min,
@@ -48,9 +52,12 @@ def search_adzuna(keywords: str, location: str, country_code: str = "us", num: i
                 "salary_display": _fmt_salary(salary_min, salary_max),
                 "posted_date": j.get("created", "")[:10] if j.get("created") else "",
                 "source": "Adzuna",
+                "employment_type": j.get("contract_type", ""),
+                "remote": "remote" in loc_name.lower() or j.get("contract_type", "").lower() == "remote",
             })
         return jobs
-    except Exception:
+    except Exception as e:
+        logger.warning("Adzuna search failed: %s", e)
         return []
 
 
@@ -133,7 +140,8 @@ def search_jsearch(keywords: str, location: str, country: str = "United States",
                     "employment_type": j.get("job_employment_type", ""),
                     "remote": j.get("job_is_remote", False),
                 })
-        except Exception:
+        except Exception as e:
+            logger.warning("JSearch page %d failed: %s", page, e)
             break
 
     return jobs
@@ -181,7 +189,8 @@ def search_remoteok(keywords: str, num: int = 20) -> List[Dict]:
             if len(jobs) >= num:
                 break
         return jobs
-    except Exception:
+    except Exception as e:
+        logger.warning("RemoteOK search failed: %s", e)
         return []
 
 
@@ -287,7 +296,8 @@ def search_the_muse(keywords: str, location: str, country: str = "United States"
             })
 
         return jobs
-    except Exception:
+    except Exception as e:
+        logger.warning("The Muse search failed: %s", e)
         return []
 
 
@@ -364,7 +374,8 @@ def search_serpapi_google_jobs(keywords: str, location: str, country: str = "Uni
             })
 
         return jobs
-    except Exception:
+    except Exception as e:
+        logger.warning("SerpAPI search failed: %s", e)
         return []
 
 
@@ -416,6 +427,52 @@ def get_active_sources() -> list[str]:
     if os.getenv("ADZUNA_APP_ID") and os.getenv("ADZUNA_API_KEY"):
         sources.append("Adzuna")
     return sources
+
+
+def get_source_status() -> list[dict]:
+    """Return detailed status of each job source for display in the UI."""
+    return [
+        {
+            "name": "JSearch (RapidAPI)",
+            "active": bool(os.getenv("RAPIDAPI_KEY")),
+            "covers": "LinkedIn · Indeed · Glassdoor · ZipRecruiter",
+            "setup": "rapidapi.com → search 'JSearch' → subscribe (~$10/mo)",
+            "env_var": "RAPIDAPI_KEY",
+            "priority": 1,
+        },
+        {
+            "name": "SerpAPI (Google Jobs)",
+            "active": bool(os.getenv("SERPAPI_KEY")),
+            "covers": "LinkedIn · Indeed · Glassdoor · Google Jobs",
+            "setup": "serpapi.com → free 100 searches/month",
+            "env_var": "SERPAPI_KEY",
+            "priority": 2,
+        },
+        {
+            "name": "Adzuna",
+            "active": bool(os.getenv("ADZUNA_APP_ID") and os.getenv("ADZUNA_API_KEY")),
+            "covers": "Global job board · strong in US/UK/AU",
+            "setup": "developer.adzuna.com → free registration",
+            "env_var": "ADZUNA_APP_ID + ADZUNA_API_KEY",
+            "priority": 3,
+        },
+        {
+            "name": "The Muse",
+            "active": True,
+            "covers": "Tech/startup jobs (limited volume)",
+            "setup": "No key required",
+            "env_var": None,
+            "priority": 4,
+        },
+        {
+            "name": "RemoteOK",
+            "active": True,
+            "covers": "Remote-only tech jobs",
+            "setup": "No key required",
+            "env_var": None,
+            "priority": 5,
+        },
+    ]
 
 
 def _fmt_salary(low, high) -> str:

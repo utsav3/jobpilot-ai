@@ -468,8 +468,10 @@ with tab2:
                     unsafe_allow_html=True,
                 )
 
-            cols = st.columns(min(len(sugg.get("suggested_searches", [])), 3))
-            for i, s in enumerate(sugg.get("suggested_searches", [])[:3]):
+            searches = sugg.get("suggested_searches", [])[:3]
+            n_cols = max(len(searches), 1)
+            cols = st.columns(n_cols)
+            for i, s in enumerate(searches):
                 loc_icon = {"remote": "🌐", "onsite": "🏢", "hybrid": "🔄"}.get(s.get("location_type", ""), "📍")
                 with cols[i]:
                     st.markdown(
